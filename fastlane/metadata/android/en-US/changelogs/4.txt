@@ -1,0 +1,1 @@
+• Added Settings option to name extracted frames using the original video filename and frame number (<VideoName>_frame<N>.png) instead of timestamp (#7)

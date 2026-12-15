@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -216,6 +217,8 @@ fun FrameExtractorApp() {
 
     val prefs = remember { context.getSharedPreferences("frame_extractor_prefs", android.content.Context.MODE_PRIVATE) }
     var showFineSelection by remember { mutableStateOf(prefs.getBoolean("show_fine_selection", false)) }
+    var useVideoNameAndFrameNumber by remember { mutableStateOf(prefs.getBoolean("use_video_name_and_frame_number", false)) }
+    var videoFileNameBase by remember { mutableStateOf<String?>(null) }
     var showSettingsMenu by remember { mutableStateOf(false) }
     var showChangelogDialog by remember { mutableStateOf(false) }
 
@@ -282,6 +285,7 @@ fun FrameExtractorApp() {
                 return@rememberLauncherForActivityResult
             }
             videoUri = uri
+            videoFileNameBase = getVideoFileNameBase(context, uri)
             currentPositionUs = 0L
             resetFineTuneSlider()
             isPlaying = false
@@ -500,6 +504,39 @@ fun FrameExtractorApp() {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
+                                        useVideoNameAndFrameNumber = !useVideoNameAndFrameNumber
+                                        prefs.edit().putBoolean("use_video_name_and_frame_number", useVideoNameAndFrameNumber).apply()
+                                    }
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "Name frames by video & frame #",
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                    Text(
+                                        text = "Save as <VideoName>_frame<N>.png instead of timestamp",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = useVideoNameAndFrameNumber,
+                                    onCheckedChange = { checked ->
+                                        useVideoNameAndFrameNumber = checked
+                                        prefs.edit().putBoolean("use_video_name_and_frame_number", checked).apply()
+                                    }
+                                )
+                            }
+
+                            HorizontalDivider()
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
                                         showChangelogDialog = true
                                     }
                                     .padding(vertical = 12.dp),
@@ -512,7 +549,7 @@ fun FrameExtractorApp() {
                                         style = MaterialTheme.typography.bodyLarge
                                     )
                                     Text(
-                                        text = "View release notes & version history (v1.2)",
+                                        text = "View release notes & version history (v1.3)",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -589,6 +626,32 @@ fun FrameExtractorApp() {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
+                                        text = "v1.3",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = "2026-12-14",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Text(
+                                    text = "• Added Settings option to name extracted frames using the original video filename and frame number (<VideoName>_frame<N>.png) instead of timestamp (#7)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            HorizontalDivider()
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
                                         text = "v1.2",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = Color.White
@@ -596,7 +659,7 @@ fun FrameExtractorApp() {
                                     Text(
                                         text = "2026-11-23",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Text(
@@ -676,6 +739,7 @@ fun FrameExtractorApp() {
                 IconButton(
                     onClick = {
                         videoUri = null
+                        videoFileNameBase = null
                         currentBitmap = null
                         isPlaying = false
                         currentPositionUs = 0L
@@ -862,6 +926,13 @@ fun FrameExtractorApp() {
                                 isPlaying = false
                                 val targetPositionUs = currentPositionUs
                                 val targetPositionMs = currentPositionMs
+                                val targetFrameNumber = currentFrame
+                                val targetFileName = if (useVideoNameAndFrameNumber) {
+                                    val baseName = videoFileNameBase?.takeIf { it.isNotBlank() } ?: "ExtractedFrame"
+                                    "${baseName}_frame${targetFrameNumber}.png"
+                                } else {
+                                    "ExtractedFrame_${targetPositionMs}ms.png"
+                                }
                                 scope.launch {
                                     try {
                                         withContext(Dispatchers.IO) {
@@ -875,9 +946,9 @@ fun FrameExtractorApp() {
                                                 totalFrames = totalFrameCount,
                                                 frameTimestampsUs = frameTimestampsUs
                                             ) ?: currentBitmap!!
-                                            saveBitmapToPictures(context, fullResBitmap, targetPositionMs)
+                                            saveBitmapToPictures(context, fullResBitmap, targetFileName)
                                         }
-                                        Toast.makeText(context, "Saved frame to Pictures!", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Saved $targetFileName to Pictures!", Toast.LENGTH_SHORT).show()
                                     } catch (e: Exception) {
                                         e.printStackTrace()
                                         Toast.makeText(context, "Error saving frame: ${e.message}", Toast.LENGTH_LONG).show()
@@ -1063,8 +1134,26 @@ private fun extractVideoFrameTimestampsUs(context: android.content.Context, uri:
     }
 }
 
-private fun saveBitmapToPictures(context: android.content.Context, bitmap: Bitmap, timestampMs: Long) {
-    val fileName = "ExtractedFrame_${timestampMs}ms.png"
+private fun getVideoFileNameBase(context: android.content.Context, uri: Uri): String? {
+    val rawName = try {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (nameIndex >= 0 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
+        }
+    } catch (_: Exception) {
+        null
+    } ?: uri.lastPathSegment
+
+    val fileName = rawName?.substringAfterLast('/')?.trim() ?: return null
+    if (fileName.isBlank()) return null
+
+    val dotIndex = fileName.lastIndexOf('.')
+    val base = if (dotIndex > 0) fileName.substring(0, dotIndex) else fileName
+    val sanitized = base.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+    return sanitized.takeIf { it.isNotBlank() }
+}
+
+private fun saveBitmapToPictures(context: android.content.Context, bitmap: Bitmap, fileName: String) {
     val contentValues = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
         put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
