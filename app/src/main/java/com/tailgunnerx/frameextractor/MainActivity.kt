@@ -1,6 +1,7 @@
 package com.tailgunnerx.frameextractor
 
 import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
 import com.tailgunnerx.frameextractor.ui.theme.FrameExtractorTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -175,6 +177,9 @@ val OpenInNewIcon = ImageVector.Builder("OpenInNew", 24.dp, 24.dp, 24f, 24f).app
 }.build()
 
 class MainActivity : ComponentActivity() {
+    // Video handed to us by another app ("Open with" / "Share"), consumed by the UI once loaded
+    private var incomingVideoUri by mutableStateOf<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Issue #2: Edge-to-edge full screen with transparent status/navigation bars
         enableEdgeToEdge(
@@ -182,17 +187,43 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        // Only on a fresh launch: after a configuration change the intent is still the original one
+        if (savedInstanceState == null) {
+            incomingVideoUri = extractVideoUri(intent)
+        }
         setContent {
             // Issue #3: Material You Dynamic Color Theme (dark mode for video studio canvas)
             FrameExtractorTheme(darkTheme = true, dynamicColor = true) {
-                FrameExtractorApp()
+                FrameExtractorApp(
+                    incomingVideoUri = incomingVideoUri,
+                    onIncomingVideoConsumed = { incomingVideoUri = null }
+                )
             }
         }
+    }
+
+    // launchMode="singleTop": a new "Open with" while the app is in front lands here
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractVideoUri(intent)?.let { incomingVideoUri = it }
+    }
+}
+
+private fun extractVideoUri(intent: Intent?): Uri? {
+    if (intent == null) return null
+    return when (intent.action) {
+        Intent.ACTION_VIEW -> intent.data
+        Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        else -> null
     }
 }
 
 @Composable
-fun FrameExtractorApp() {
+fun FrameExtractorApp(
+    incomingVideoUri: Uri? = null,
+    onIncomingVideoConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     var videoUri by remember { mutableStateOf<Uri?>(null) }
     var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -276,13 +307,13 @@ fun FrameExtractorApp() {
         }
     }
 
-    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
+    fun loadVideo(uri: Uri) {
+        run {
             try {
                 retriever.setDataSource(context, uri)
             } catch (e: Exception) {
                 Toast.makeText(context, "Unable to open video: ${e.message}", Toast.LENGTH_LONG).show()
-                return@rememberLauncherForActivityResult
+                return
             }
             videoUri = uri
             videoFileNameBase = getVideoFileNameBase(context, uri)
@@ -329,6 +360,17 @@ fun FrameExtractorApp() {
                 }
             }
         }
+    }
+
+    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) loadVideo(uri)
+    }
+
+    // Video opened from another app via "Open with" / "Share"
+    LaunchedEffect(incomingVideoUri) {
+        val uri = incomingVideoUri ?: return@LaunchedEffect
+        loadVideo(uri)
+        onIncomingVideoConsumed()
     }
 
     val prevInteractionSource = remember { MutableInteractionSource() }
