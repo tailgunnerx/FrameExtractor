@@ -9,6 +9,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -33,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -48,6 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
 import com.tailgunnerx.frameextractor.ui.theme.FrameExtractorTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -379,40 +384,37 @@ fun FrameExtractorApp(
     val nextInteractionSource = remember { MutableInteractionSource() }
     val isNextPressed by nextInteractionSource.collectIsPressedAsState()
 
-    // Reactive, lock-free frame decoder (Issue #5 fix: scaled preview during playback/scrubbing + full-res settle)
+    // Decode only when the requested position or preview quality changes. The conflated channel
+    // keeps scrubbing/playback from building a queue behind a slow retriever call.
     LaunchedEffect(videoUri) {
         val activeUri = videoUri ?: return@LaunchedEffect
+        val requests = Channel<Pair<Long, Boolean>>(Channel.CONFLATED)
+        val producer = launch {
+            snapshotFlow { currentPositionUs to !(isPlaying || isScrubbing || isPrevPressed || isNextPressed) }
+                .distinctUntilChanged()
+                .collect { requests.send(it) }
+        }
         withContext(Dispatchers.IO) {
             val workerRetriever = MediaMetadataRetriever()
             try {
                 workerRetriever.setDataSource(context, activeUri)
-                var lastDecodedUs = -1L
-                var lastDecodedFullRes = false
-
-                while (isActive) {
-                    val targetUs = currentPositionUs
-                    val fastMode = isPlaying || isScrubbing || isPrevPressed || isNextPressed
-                    val wantFullRes = !fastMode
-
-                    if (targetUs != lastDecodedUs || (wantFullRes && !lastDecodedFullRes)) {
-                        val frame = decodePreviewFrame(
-                            retriever = workerRetriever,
-                            timeUs = targetUs,
-                            videoWidth = videoWidth,
-                            videoHeight = videoHeight,
-                            fastPreview = fastMode,
-                            totalFrames = totalFrameCount,
-                            frameTimestampsUs = frameTimestampsUs
-                        )
-                        if (frame != null) {
-                            withContext(Dispatchers.Main) {
-                                currentBitmap = frame
-                            }
-                            lastDecodedUs = targetUs
-                            lastDecodedFullRes = wantFullRes
-                        }
+                var calls = 0
+                var superseded = 0
+                for ((targetUs, wantFullRes) in requests) {
+                    val startNs = SystemClock.elapsedRealtimeNanos()
+                    val frame = decodePreviewFrame(workerRetriever, targetUs, videoWidth, videoHeight,
+                        !wantFullRes, totalFrameCount, frameTimestampsUs)
+                    val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
+                    calls++
+                    // The conflated channel already contains the newest request. Do not drain
+                    // and reinsert it: a producer update between those operations could be lost.
+                    if (requests.tryReceive().isSuccess) superseded++
+                    // Show completed work even if a newer target arrived mid-decode. Discarding
+                    // every such frame can starve the display when decode is slower than playback.
+                    if (frame != null) withContext(Dispatchers.Main) { currentBitmap = frame }
+                    if (calls % 30 == 0 || elapsedMs >= (1000f / playSpeedFps)) {
+                        Log.d("FramePlayback", "decode=${"%.1f".format(Locale.US, elapsedMs)}ms interval=${1000f / playSpeedFps}ms calls=$calls superseded=$superseded")
                     }
-                    delay(4)
                 }
             } finally {
                 try {
@@ -420,24 +422,39 @@ fun FrameExtractorApp(
                 } catch (_: Exception) {}
             }
         }
+        producer.cancel()
+        requests.close()
     }
 
     // Playback loop synchronized with decoding so pause is instant and frames don't queue up
     LaunchedEffect(isPlaying, playSpeedFps) {
         if (isPlaying) {
+            var deadlineMs = SystemClock.elapsedRealtime()
             while (isActive && isPlaying) {
-                val frameStartMs = SystemClock.elapsedRealtime()
-                val targetDelayMs = (1000f / playSpeedFps).toLong().coerceAtLeast(16L)
-
-                val beforeUs = currentPositionUs
+                val intervalMs = (1000f / playSpeedFps).toLong().coerceAtLeast(16L)
                 stepFrame(1)
-                if (currentPositionUs == beforeUs || (currentPositionUs / 1000L) >= videoDurationMs) {
+                if ((currentPositionUs / 1000L) >= videoDurationMs) {
                     isPlaying = false
                     break
                 }
-
-                val elapsed = SystemClock.elapsedRealtime() - frameStartMs
-                delay(max(4L, targetDelayMs - elapsed))
+                deadlineMs += intervalMs
+                val now = SystemClock.elapsedRealtime()
+                if (now > deadlineMs) {
+                    val skippedTicks = (now - deadlineMs) / intervalMs + 1
+                    val frameSteps = skippedTicks.toInt().coerceAtMost(10_000)
+                    val timestamps = frameTimestampsUs
+                    if (timestamps != null && timestamps.isNotEmpty()) {
+                        val index = findClosestFrameIndex(timestamps, currentPositionUs)
+                        currentPositionUs = timestamps[(index + frameSteps).coerceAtMost(timestamps.lastIndex)]
+                        resetFineTuneSlider()
+                    } else {
+                        currentPositionUs = (currentPositionUs + frameSteps * msPerFrame * 1000L)
+                            .coerceAtMost(videoDurationMs * 1000L)
+                        resetFineTuneSlider()
+                    }
+                    deadlineMs += skippedTicks * intervalMs
+                }
+                delay((deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
             }
         }
     }
@@ -868,7 +885,7 @@ fun FrameExtractorApp(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Frame $currentFrame / $totalFrames", color = Color.White, style = MaterialTheme.typography.labelLarge)
-                        Text("${playSpeedFps.roundToInt()} FPS Speed", color = Color.Gray, style = MaterialTheme.typography.labelLarge)
+                        Text("${playSpeedFps.roundToInt()} source frames/s", color = Color.Gray, style = MaterialTheme.typography.labelLarge)
                     }
                     if (showFineSelection) {
                         Row(
