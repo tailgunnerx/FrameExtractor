@@ -1,6 +1,7 @@
 package com.tailgunnerx.frameextractor
 
 import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
 import com.tailgunnerx.frameextractor.ui.theme.FrameExtractorTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -175,6 +177,9 @@ val OpenInNewIcon = ImageVector.Builder("OpenInNew", 24.dp, 24.dp, 24f, 24f).app
 }.build()
 
 class MainActivity : ComponentActivity() {
+    private var incomingVideoRequest by mutableStateOf<Pair<Uri, Int>?>(null)
+    private var incomingRequestCounter = 0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Issue #2: Edge-to-edge full screen with transparent status/navigation bars
         enableEdgeToEdge(
@@ -182,19 +187,49 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            extractIncomingVideoUri(intent)?.let { uri ->
+                incomingVideoRequest = uri to ++incomingRequestCounter
+            }
+        }
         setContent {
             // Issue #3: Material You Dynamic Color Theme (dark mode for video studio canvas)
             FrameExtractorTheme(darkTheme = true, dynamicColor = true) {
-                FrameExtractorApp()
+                FrameExtractorApp(
+                    incomingVideoRequest = incomingVideoRequest,
+                    onIncomingVideoConsumed = { incomingVideoRequest = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractIncomingVideoUri(intent)?.let { uri ->
+            incomingVideoRequest = uri to ++incomingRequestCounter
         }
     }
 }
 
+private fun extractIncomingVideoUri(intent: Intent?): Uri? {
+    if (intent == null) return null
+    return when (intent.action) {
+        Intent.ACTION_VIEW -> intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        else -> null
+    }
+}
+
 @Composable
-fun FrameExtractorApp() {
+fun FrameExtractorApp(
+    incomingVideoRequest: Pair<Uri, Int>? = null,
+    onIncomingVideoConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     var videoUri by remember { mutableStateOf<Uri?>(null) }
+    var videoLoadToken by remember { mutableIntStateOf(0) }
     var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var currentPositionUs by remember { mutableLongStateOf(0L) }
     val currentPositionMs = currentPositionUs / 1000L
@@ -276,59 +311,69 @@ fun FrameExtractorApp() {
         }
     }
 
-    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
-            try {
-                retriever.setDataSource(context, uri)
-            } catch (e: Exception) {
-                Toast.makeText(context, "Unable to open video: ${e.message}", Toast.LENGTH_LONG).show()
-                return@rememberLauncherForActivityResult
-            }
-            videoUri = uri
-            videoFileNameBase = getVideoFileNameBase(context, uri)
-            currentPositionUs = 0L
-            resetFineTuneSlider()
-            isPlaying = false
-            frameTimestampsUs = null
+    fun loadVideo(uri: Uri) {
+        try {
+            retriever.setDataSource(context, uri)
+        } catch (e: Exception) {
+            Toast.makeText(context, "Unable to open video: ${e.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        currentBitmap = null
+        videoUri = uri
+        videoLoadToken++
+        videoFileNameBase = getVideoFileNameBase(context, uri)
+        currentPositionUs = 0L
+        resetFineTuneSlider()
+        isPlaying = false
+        frameTimestampsUs = null
 
-            videoDurationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        videoDurationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
 
-            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            if (rotation == 90 || rotation == 270) {
-                videoWidth = rawH
-                videoHeight = rawW
-            } else {
-                videoWidth = rawW
-                videoHeight = rawH
-            }
-            videoResolution = if (videoWidth > 0 && videoHeight > 0) "${videoWidth}x${videoHeight}" else "Unknown"
+        val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        if (rotation == 90 || rotation == 270) {
+            videoWidth = rawH
+            videoHeight = rawW
+        } else {
+            videoWidth = rawW
+            videoHeight = rawH
+        }
+        videoResolution = if (videoWidth > 0 && videoHeight > 0) "${videoWidth}x${videoHeight}" else "Unknown"
 
-            val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
-            totalFrameCount = frameCount
-            if (frameCount > 0 && videoDurationMs > 0) {
-                videoFps = frameCount.toFloat() / (videoDurationMs.toFloat() / 1000f)
-            } else {
-                videoFps = 30f
-            }
-            msPerFrame = (1000f / videoFps).roundToLong().coerceAtLeast(1L)
+        val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull() ?: 0
+        totalFrameCount = frameCount
+        if (frameCount > 0 && videoDurationMs > 0) {
+            videoFps = frameCount.toFloat() / (videoDurationMs.toFloat() / 1000f)
+        } else {
+            videoFps = 30f
+        }
+        msPerFrame = (1000f / videoFps).roundToLong().coerceAtLeast(1L)
 
-            // Index exact frame timestamps in background using MediaExtractor for fast & exact frame stepping
-            scope.launch(Dispatchers.IO) {
-                val timestamps = extractVideoFrameTimestampsUs(context, uri)
-                if (timestamps != null && timestamps.isNotEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        if (videoUri == uri) {
-                            frameTimestampsUs = timestamps
-                            if (totalFrameCount <= 0) {
-                                totalFrameCount = timestamps.size
-                            }
+        // Index exact frame timestamps in background using MediaExtractor for fast & exact frame stepping
+        scope.launch(Dispatchers.IO) {
+            val timestamps = extractVideoFrameTimestampsUs(context, uri)
+            if (timestamps != null && timestamps.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    if (videoUri == uri) {
+                        frameTimestampsUs = timestamps
+                        if (totalFrameCount <= 0) {
+                            totalFrameCount = timestamps.size
                         }
                     }
                 }
             }
         }
+    }
+
+    val pickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) loadVideo(uri)
+    }
+
+    LaunchedEffect(incomingVideoRequest) {
+        val request = incomingVideoRequest ?: return@LaunchedEffect
+        loadVideo(request.first)
+        onIncomingVideoConsumed()
     }
 
     val prevInteractionSource = remember { MutableInteractionSource() }
@@ -338,7 +383,7 @@ fun FrameExtractorApp() {
     val isNextPressed by nextInteractionSource.collectIsPressedAsState()
 
     // Reactive, lock-free frame decoder (Issue #5 fix: scaled preview during playback/scrubbing + full-res settle)
-    LaunchedEffect(videoUri) {
+    LaunchedEffect(videoUri, videoLoadToken) {
         val activeUri = videoUri ?: return@LaunchedEffect
         withContext(Dispatchers.IO) {
             val workerRetriever = MediaMetadataRetriever()
@@ -549,7 +594,7 @@ fun FrameExtractorApp() {
                                         style = MaterialTheme.typography.bodyLarge
                                     )
                                     Text(
-                                        text = "View release notes & version history (v1.3)",
+                                        text = "View release notes & version history (v1.4)",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -626,6 +671,32 @@ fun FrameExtractorApp() {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
+                                        text = "v1.4",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = "2026-12-22",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Text(
+                                    text = "• Added \"Open with\" and Share sheet support so videos can be opened directly in FrameExtractor from galleries, file managers, and other apps (#8)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            HorizontalDivider()
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
                                         text = "v1.3",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = Color.White
@@ -633,7 +704,7 @@ fun FrameExtractorApp() {
                                     Text(
                                         text = "2026-12-14",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Text(
@@ -759,9 +830,9 @@ fun FrameExtractorApp() {
         }
 
         // --- IMAGE VIEWER ---
-        var scale by remember(videoUri) { mutableFloatStateOf(1f) }
-        var offsetX by remember(videoUri) { mutableFloatStateOf(0f) }
-        var offsetY by remember(videoUri) { mutableFloatStateOf(0f) }
+        var scale by remember(videoUri, videoLoadToken) { mutableFloatStateOf(1f) }
+        var offsetX by remember(videoUri, videoLoadToken) { mutableFloatStateOf(0f) }
+        var offsetY by remember(videoUri, videoLoadToken) { mutableFloatStateOf(0f) }
 
         Box(
             modifier = Modifier

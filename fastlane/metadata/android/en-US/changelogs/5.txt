@@ -1,0 +1,1 @@
+• Added "Open with" and Share sheet support so videos can be opened directly in FrameExtractor from galleries, file managers, and other apps (#8)
