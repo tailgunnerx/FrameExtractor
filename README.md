@@ -16,6 +16,14 @@ Frame Extractor is a utility designed for photographers, developers, and creator
 - **📁 Integrated Video Browser:** Quickly select videos from your device's storage via a sleek, thumbnail-driven interface.
 - **🔒 Privacy Guaranteed:** 100% offline. No internet permissions, no tracking, and no data collection.
 
+## Export and display settings in v1.5
+
+Frames still go to Pictures/FrameExtractor by default. Tap **Export location** in Settings to choose another folder or reset it. **Save frames per video** creates a subfolder using the video name without its extension. Videos with the same base name share a folder. Repeated exports keep both files.
+
+**Preserve original timestamp** writes the source capture time to PNG EXIF metadata when available. The filename and filesystem modification time still follow normal export behavior. Gallery support for PNG metadata varies. Both export switches start off.
+
+Turn off **Show FPS +/- buttons** to hide only the speed controls. Settings scrolls on phones and expands on wider screens.
+
 ## 📱 Specifications
 - **Package ID:** `com.tailgunnerx.frameextractor`
 - **License:** [Apache License 2.0](LICENSE)

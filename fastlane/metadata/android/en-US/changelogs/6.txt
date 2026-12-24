@@ -1,0 +1,4 @@
+Choose an export folder and optionally group frames by video.
+Preserve the source capture date in PNG metadata when available.
+Hide playback speed buttons in Settings.
+Updated the dark launch screen, toolbar colors and tablet settings layout.

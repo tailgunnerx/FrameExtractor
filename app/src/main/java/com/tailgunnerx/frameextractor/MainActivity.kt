@@ -1,6 +1,5 @@
 package com.tailgunnerx.frameextractor
 
-import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaExtractor
@@ -9,9 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -28,6 +25,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -43,7 +42,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
 import com.tailgunnerx.frameextractor.ui.theme.FrameExtractorTheme
@@ -253,6 +255,32 @@ fun FrameExtractorApp(
     val prefs = remember { context.getSharedPreferences("frame_extractor_prefs", android.content.Context.MODE_PRIVATE) }
     var showFineSelection by remember { mutableStateOf(prefs.getBoolean("show_fine_selection", false)) }
     var useVideoNameAndFrameNumber by remember { mutableStateOf(prefs.getBoolean("use_video_name_and_frame_number", false)) }
+    var perVideo by remember { mutableStateOf(prefs.getBoolean("per_video", false)) }
+    var keepDate by remember { mutableStateOf(prefs.getBoolean("keep_date", false)) }
+    var showSpeedButtons by remember { mutableStateOf(prefs.getBoolean("speed_buttons", true)) }
+    var captureTime by remember { mutableStateOf<Long?>(null) }
+    var exportTree by remember { mutableStateOf(prefs.getString("export_tree", null)) }
+    val treeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+    fun changeTree(next: String?) {
+        val previous = exportTree
+        exportTree = next
+        prefs.edit().putString("export_tree", next).apply()
+        if (previous != null && previous != next) {
+            runCatching { context.contentResolver.releasePersistableUriPermission(Uri.parse(previous), treeFlags) }
+        }
+    }
+
+    val chooseTree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(tree, treeFlags)
+                changeTree(tree.toString())
+            } catch (_: SecurityException) {
+                Toast.makeText(context, "Choose a folder that allows saving files", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     var videoFileNameBase by remember { mutableStateOf<String?>(null) }
     var showSettingsMenu by remember { mutableStateOf(false) }
     var showChangelogDialog by remember { mutableStateOf(false) }
@@ -321,6 +349,7 @@ fun FrameExtractorApp(
         currentBitmap = null
         videoUri = uri
         videoLoadToken++
+        captureTime = parseCaptureTime(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE))
         videoFileNameBase = getVideoFileNameBase(context, uri)
         currentPositionUs = 0L
         resetFineTuneSlider()
@@ -465,117 +494,79 @@ fun FrameExtractorApp(
         }
     }
 
+    val config = LocalConfiguration.current
+    val wide = config.screenWidthDp >= 600
+    val compactBar = config.screenWidthDp < 400 || config.fontScale > 1.1f
+    val dynamicColors = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val background = if (dynamicColors && videoUri == null) MaterialTheme.colorScheme.background else Color.Black
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(background)
             .windowInsetsPadding(WindowInsets.safeDrawing),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // --- TOP BAR ---
         Row(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = if (compactBar) 8.dp else 16.dp, vertical = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Frame Extractor", color = Color.White, style = MaterialTheme.typography.titleLarge)
-                    IconButton(
-                        onClick = { showSettingsMenu = true },
-                        modifier = Modifier.padding(start = 6.dp).size(44.dp)
-                    ) {
-                        Icon(
-                            imageVector = SettingsIcon,
-                            contentDescription = "Settings",
-                            tint = Color(0xFFE040FB),
-                            modifier = Modifier.size(30.dp)
-                        )
-                    }
-                }
+                Text(
+                    "Frame Extractor", color = Color.White,
+                    style = if (compactBar) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
                 if (videoUri != null) {
                     val formattedFps = String.format(Locale.US, "%.1f", videoFps)
-                    Text("$videoResolution • $formattedFps FPS", color = Color.Gray, style = MaterialTheme.typography.bodyMedium)
+                    Text("$videoResolution • $formattedFps FPS", color = Color.Gray, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
 
             if (showSettingsMenu) {
                 AlertDialog(
                     onDismissRequest = { showSettingsMenu = false },
+                    properties = DialogProperties(usePlatformDefaultWidth = !wide),
+                    modifier = if (wide) Modifier.width((config.screenWidthDp - 48).coerceAtMost(600).dp) else Modifier,
                     title = {
                         Text("Settings", style = MaterialTheme.typography.titleLarge)
                     },
                     text = {
                         Column(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showFineSelection = !showFineSelection
-                                        prefs.edit().putBoolean("show_fine_selection", showFineSelection).apply()
-                                        resetFineTuneSlider()
-                                    }
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text(
-                                        text = "Fine selection slider",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = "Show ±10s precision scrubbing bar and millisecond timestamps",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = showFineSelection,
-                                    onCheckedChange = { checked ->
-                                        showFineSelection = checked
-                                        prefs.edit().putBoolean("show_fine_selection", checked).apply()
-                                        resetFineTuneSlider()
-                                    }
-                                )
+                            SettingSwitch("Fine selection slider", "Show ±10s precision scrubbing bar and millisecond timestamps", showFineSelection) {
+                                showFineSelection = it
+                                prefs.edit().putBoolean("show_fine_selection", it).apply()
+                                resetFineTuneSlider()
                             }
-
+                            SettingSwitch("Show FPS +/- buttons", "Adjust playback speed with the minus and plus buttons.", showSpeedButtons) {
+                                showSpeedButtons = it
+                                prefs.edit().putBoolean("speed_buttons", it).apply()
+                            }
                             HorizontalDivider()
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        useVideoNameAndFrameNumber = !useVideoNameAndFrameNumber
-                                        prefs.edit().putBoolean("use_video_name_and_frame_number", useVideoNameAndFrameNumber).apply()
-                                    }
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text(
-                                        text = "Name frames by video & frame #",
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    Text(
-                                        text = "Save as <VideoName>_frame<N>.png instead of timestamp",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = useVideoNameAndFrameNumber,
-                                    onCheckedChange = { checked ->
-                                        useVideoNameAndFrameNumber = checked
-                                        prefs.edit().putBoolean("use_video_name_and_frame_number", checked).apply()
-                                    }
-                                )
+                            Column(Modifier.fillMaxWidth().clickable { chooseTree.launch(exportTree?.let(Uri::parse)) }.padding(vertical = 8.dp)) {
+                                Text("Export location", style = MaterialTheme.typography.bodyLarge)
+                                Text(exportTree?.let { Uri.parse(it).lastPathSegment } ?: "Pictures/FrameExtractor",
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-
+                            if (exportTree != null) {
+                                TextButton(onClick = { changeTree(null) }) { Text("Reset to default folder") }
+                            }
+                            SettingSwitch("Save frames per video", "Create a subfolder named after the video.", perVideo) {
+                                perVideo = it
+                                prefs.edit().putBoolean("per_video", it).apply()
+                            }
+                            SettingSwitch("Preserve original timestamp", "Copy the video capture date into PNG metadata when available.", keepDate) {
+                                keepDate = it
+                                prefs.edit().putBoolean("keep_date", it).apply()
+                            }
+                            SettingSwitch("Name frames by video & frame #", "Save as <VideoName>_frame<N>.png instead of timestamp", useVideoNameAndFrameNumber) {
+                                useVideoNameAndFrameNumber = it
+                                prefs.edit().putBoolean("use_video_name_and_frame_number", it).apply()
+                            }
                             HorizontalDivider()
 
                             Row(
@@ -594,7 +585,7 @@ fun FrameExtractorApp(
                                         style = MaterialTheme.typography.bodyLarge
                                     )
                                     Text(
-                                        text = "View release notes & version history (v1.4)",
+                                        text = "View release notes & version history (v1.5)",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -664,6 +655,9 @@ fun FrameExtractorApp(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            Text("v1.5", style = MaterialTheme.typography.titleMedium)
+                            Text("Choose an export folder, group frames by video or preserve capture dates in PNG metadata. Hide speed buttons in Settings. Updated the dark launch screen, toolbar and tablet settings layout.")
+                            HorizontalDivider()
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -818,14 +812,25 @@ fun FrameExtractorApp(
                         videoDurationMs = 0L
                         frameTimestampsUs = null
                     },
-                    modifier = Modifier.padding(end = 8.dp)
+                    modifier = Modifier.padding(end = if (compactBar) 0.dp else 8.dp)
                 ) {
                     Icon(CloseIcon, contentDescription = "Eject Video", tint = MaterialTheme.colorScheme.error)
                 }
             }
 
-            Button(onClick = { pickerLauncher.launch("video/*") }) {
-                Text(if (videoUri == null) "Open Video" else "Change")
+            Button(
+                onClick = { pickerLauncher.launch("video/*") },
+                contentPadding = PaddingValues(horizontal = if (compactBar) 8.dp else 16.dp)
+            ) {
+                Text(if (videoUri == null) "Open Video" else "Change", maxLines = 1)
+            }
+            IconButton(onClick = { showSettingsMenu = true }) {
+                Icon(
+                    imageVector = SettingsIcon,
+                    contentDescription = "Settings",
+                    tint = if (dynamicColors) MaterialTheme.colorScheme.primary else Color(0xFFE040FB),
+                    modifier = Modifier.size(30.dp)
+                )
             }
         }
 
@@ -985,7 +990,7 @@ fun FrameExtractorApp(
                                 if (isExtracting || currentBitmap == null) return@FloatingActionButton
 
                                 // Check for legacy permission on older devices (API 28 and below)
-                                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                                if (exportTree == null && Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
                                     val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
                                     if (context.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                                         permissionLauncher.launch(permission)
@@ -1004,9 +1009,15 @@ fun FrameExtractorApp(
                                 } else {
                                     "ExtractedFrame_${targetPositionMs}ms.png"
                                 }
+                                val options = ExportOptions(
+                                    tree = exportTree,
+                                    folder = if (perVideo) videoFolder(videoFileNameBase) else null,
+                                    captureTime = if (keepDate) captureTime else null
+                                )
+                                val missingDate = keepDate && captureTime == null
                                 scope.launch {
                                     try {
-                                        withContext(Dispatchers.IO) {
+                                        val savedName = withContext(Dispatchers.IO) {
                                             // Decode full-resolution frame for saving
                                             val fullResBitmap = decodePreviewFrame(
                                                 retriever = retriever,
@@ -1017,9 +1028,10 @@ fun FrameExtractorApp(
                                                 totalFrames = totalFrameCount,
                                                 frameTimestampsUs = frameTimestampsUs
                                             ) ?: currentBitmap!!
-                                            saveBitmapToPictures(context, fullResBitmap, targetFileName)
+                                            saveFrame(context, fullResBitmap, targetFileName, options)
                                         }
-                                        Toast.makeText(context, "Saved $targetFileName to Pictures!", Toast.LENGTH_SHORT).show()
+                                        val message = if (missingDate) "Saved $savedName (no capture date available)" else "Saved $savedName"
+                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                     } catch (e: Exception) {
                                         e.printStackTrace()
                                         Toast.makeText(context, "Error saving frame: ${e.message}", Toast.LENGTH_LONG).show()
@@ -1050,8 +1062,10 @@ fun FrameExtractorApp(
                         }
 
                         // Slow Down
-                        IconButton(onClick = { playSpeedFps = (playSpeedFps - 1f).coerceAtLeast(1f) }) {
-                            Icon(RemoveIcon, contentDescription = "Slower", tint = Color.Gray)
+                        if (showSpeedButtons) {
+                            IconButton(onClick = { playSpeedFps = (playSpeedFps - 1f).coerceAtLeast(1f) }) {
+                                Icon(RemoveIcon, contentDescription = "Slower", tint = Color.Gray)
+                            }
                         }
 
                         // Prev Frame
@@ -1094,8 +1108,10 @@ fun FrameExtractorApp(
                         }
 
                         // Speed Up
-                        IconButton(onClick = { playSpeedFps = (playSpeedFps + 1f).coerceAtMost(60f) }) {
-                            Icon(AddIcon, contentDescription = "Faster", tint = Color.Gray)
+                        if (showSpeedButtons) {
+                            IconButton(onClick = { playSpeedFps = (playSpeedFps + 1f).coerceAtMost(60f) }) {
+                                Icon(AddIcon, contentDescription = "Faster", tint = Color.Gray)
+                            }
                         }
                     }
                 }
@@ -1224,36 +1240,16 @@ private fun getVideoFileNameBase(context: android.content.Context, uri: Uri): St
     return sanitized.takeIf { it.isNotBlank() }
 }
 
-private fun saveBitmapToPictures(context: android.content.Context, bitmap: Bitmap, fileName: String) {
-    val contentValues = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-        put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/FrameExtractor")
+@Composable
+private fun SettingSwitch(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-    }
-
-    val resolver = context.contentResolver
-    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-        ?: throw Exception("Failed to create MediaStore entry")
-
-    try {
-        resolver.openOutputStream(uri)?.use { out ->
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
-                throw Exception("Failed to compress bitmap")
-            }
-        } ?: throw Exception("Failed to open output stream")
-
-        // Force the gallery to see the file immediately
-        android.media.MediaScannerConnection.scanFile(
-            context,
-            arrayOf(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES).absolutePath + "/FrameExtractor/" + fileName),
-            arrayOf("image/png"),
-            null
-        )
-    } catch (e: Exception) {
-        // Clean up the empty MediaStore entry if writing failed
-        resolver.delete(uri, null, null)
-        throw e
+        Switch(checked = checked, onCheckedChange = null)
     }
 }

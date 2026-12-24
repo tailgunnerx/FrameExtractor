@@ -1,0 +1,32 @@
+name: Android
+on: pull_request
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Build, lint and run unit tests
+        run: bash gradlew assembleDebug assembleRelease test lintDebug assembleDebugAndroidTest
+      - name: Start Android emulator
+        run: |
+          sudo chown "$USER" /dev/kvm
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          image="system-images;android-33;google_apis;x86_64"
+          sdkmanager "$image" "emulator"
+          echo no | avdmanager create avd -n phone -k "$image" --device pixel_4
+          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -no-boot-anim > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 2; done' || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+          adb shell input keyevent 82
+      - name: Test settings and PNG exports
+        run: bash gradlew connectedDebugAndroidTest

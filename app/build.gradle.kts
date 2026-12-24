@@ -15,8 +15,8 @@ android {
         minSdk = 24
         targetSdk = 34
 
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -46,6 +46,8 @@ android {
 }
 
 dependencies {
+    implementation(libs.androidx.documentfile)
+    implementation(libs.androidx.exifinterface)
     // Compose BOM (MUST be stable, not bleeding edge)
     implementation(platform(libs.androidx.compose.bom))
 
